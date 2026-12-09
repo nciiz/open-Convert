@@ -7,7 +7,7 @@ import urllib.request
 from pathlib import Path
 
 
-OWNER = "xhskabdvjdock"
+OWNER = "nciiz"
 REPO = "open-Convert"
 API = f"https://api.github.com/repos/{OWNER}/{REPO}"
 FILES = [

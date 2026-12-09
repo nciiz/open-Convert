@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,7 +38,7 @@ if Image is not None:
     Image.MAX_IMAGE_PIXELS = 40_000_000
 
 ROOT = Path(__file__).resolve().parents[1]
-app = FastAPI(title="openConvert API", version="0.2.0")
+app = FastAPI(title="openConvert API", version="0.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"], allow_methods=["GET", "POST"], allow_headers=["*"])
 MAX_UPLOAD = 150 * 1024 * 1024
 MAX_MEDIA_OUTPUT = 512 * 1024 * 1024
@@ -60,8 +61,44 @@ def find_tool(name: str) -> str | None:
 
 FFMPEG = find_tool("ffmpeg")
 FFPROBE = find_tool("ffprobe")
-SOFFICE = shutil.which("soffice") or (r"C:\Program Files\LibreOffice\program\soffice.exe" if Path(r"C:\Program Files\LibreOffice\program\soffice.exe").exists() else None)
+
+
+def find_soffice() -> str | None:
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = [
+        Path.home() / ".local/share/flatpak/exports/bin/org.libreoffice.LibreOffice",
+        Path("/var/lib/flatpak/exports/bin/org.libreoffice.LibreOffice"),
+        Path("/usr/lib/libreoffice/program/soffice"),
+        Path("/opt/libreoffice/program/soffice"),
+        Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+        Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+SOFFICE = find_soffice()
+FLATPAK = shutil.which("flatpak")
 GHOSTSCRIPT = shutil.which("gswin64c") or shutil.which("gswin32c") or shutil.which("gs")
+GIF_FPS = 12
+GIF_MAX_WIDTH = 640
+
+
+def soffice_command(arguments: list[str]) -> list[str]:
+    if not SOFFICE:
+        raise HTTPException(503, "LibreOffice غير مثبت")
+    normalized = " ".join((SOFFICE, str(Path(SOFFICE).resolve()))).replace("\\", "/").lower()
+    if "org.libreoffice.libreoffice" in normalized and "flatpak" in normalized:
+        if not FLATPAK:
+            raise HTTPException(503, "تعذر تشغيل LibreOffice من Flatpak")
+        return [FLATPAK, "run", f"--filesystem={tempfile.gettempdir()}", "org.libreoffice.LibreOffice", *arguments]
+    return [SOFFICE, *arguments]
 
 IMAGE_OUTPUTS = {"avif": "AVIF", "blp": "BLP", "bmp": "BMP", "dds": "DDS", "dib": "DIB", "eps": "EPS", "gif": "GIF", "ico": "ICO", "jp2": "JPEG2000", "jpg": "JPEG", "pcx": "PCX", "png": "PNG", "ppm": "PPM", "qoi": "QOI", "sgi": "SGI", "tga": "TGA", "tif": "TIFF", "tiff": "TIFF", "webp": "WEBP", "xbm": "XBM"}
 IMAGE_INPUTS = {"AVIF": ["avif"], "BLP": ["blp"], "BMP": ["bmp"], "DDS": ["dds"], "DIB": ["dib"], "EPS": ["eps"], "GIF": ["gif"], "ICO": ["ico"], "JPEG": ["jpg", "jpeg"], "JPEG2000": ["jp2", "j2k"], "PCX": ["pcx"], "PNG": ["png"], "PPM": ["ppm", "pgm", "pbm"], "QOI": ["qoi"], "SGI": ["sgi"], "TGA": ["tga"], "TIFF": ["tif", "tiff"], "WEBP": ["webp"], "XBM": ["xbm"]}
@@ -73,17 +110,33 @@ DOCUMENT_GROUPS = [
     {"category": "presentations", "label": "العروض التقديمية", "inputs": ["ppt", "pptx", "odp"], "outputs": ["pdf", "pptx", "odp"]},
     {"category": "spreadsheets", "label": "جداول البيانات", "inputs": ["xls", "xlsx", "ods", "csv"], "outputs": ["pdf", "xlsx", "ods"]},
 ]
+DOCUMENT_EXPORT_FILTERS = {
+    "docx": "docx:MS Word 2007 XML",
+    "odt": "odt:writer8",
+    "rtf": "rtf:Rich Text Format",
+    "txt": "txt:Text (encoded):UTF8",
+    "html": "html:HTML (StarWriter)",
+    "pptx": "pptx:Impress MS PowerPoint 2007 XML",
+    "odp": "odp:impress8",
+    "xlsx": "xlsx:Calc MS Excel 2007 XML",
+    "ods": "ods:calc8",
+}
 
 
 def has_command(*args: str) -> bool:
     return bool(FFMPEG and subprocess.run([FFMPEG, "-hide_banner", *args], capture_output=True, timeout=8).returncode == 0)
 
 
-def codec_available(name: str) -> bool:
+@lru_cache(maxsize=1)
+def ffmpeg_encoders() -> str:
     if not FFMPEG:
-        return False
+        return ""
     result = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=8)
-    return bool(re.search(rf"\b{re.escape(name)}\b", result.stdout + result.stderr))
+    return result.stdout + result.stderr
+
+
+def codec_available(name: str) -> bool:
+    return bool(re.search(rf"\b{re.escape(name)}\b", ffmpeg_encoders()))
 
 
 def capability_data() -> dict:
@@ -96,6 +149,8 @@ def capability_data() -> dict:
         img_inputs = []
     audio = [ext for ext, (codec, _) in AUDIO_CODECS.items() if codec_available(codec)] if FFMPEG else []
     video = [ext for ext, (video_codec, audio_codec) in VIDEO_CONTAINERS.items() if codec_available(video_codec) and codec_available(audio_codec)] if FFMPEG else []
+    if FFMPEG and codec_available("gif"):
+        video.append("gif")
     return {
         "maxUploadBytes": MAX_UPLOAD,
         "conversions": [
@@ -110,7 +165,14 @@ def capability_data() -> dict:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "ffmpeg": bool(FFMPEG), "ffprobe": bool(FFPROBE), "ytDlp": yt_dlp is not None}
+    return {
+        "ok": True,
+        "ffmpeg": bool(FFMPEG),
+        "ffprobe": bool(FFPROBE),
+        "libreoffice": bool(SOFFICE),
+        "gif": bool(FFMPEG and codec_available("gif")),
+        "ytDlp": yt_dlp is not None,
+    }
 
 
 @app.get("/api/capabilities")
@@ -188,6 +250,8 @@ def media_signature_ok(path: Path, ext: str) -> bool:
         return head.startswith(b"OggS")
     if ext == "flac":
         return head.startswith(b"fLaC")
+    if ext == "gif":
+        return head.startswith((b"GIF87a", b"GIF89a"))
     if ext == "mp3":
         return head.startswith(b"ID3") or (len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
     if ext == "aac":
@@ -269,7 +333,13 @@ def convert_file(file: UploadFile = File(...), target: str = Form(...)):
             profile = Path(temp) / "lo-profile"
             output_dir = Path(temp) / "converted"
             output_dir.mkdir()
-            result = subprocess.run([SOFFICE, "--headless", "--nologo", "--nodefault", "--nolockcheck", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", target, "--outdir", str(output_dir), str(source)], capture_output=True, text=True, timeout=180)
+            export_filter = DOCUMENT_EXPORT_FILTERS.get(target, target)
+            try:
+                result = subprocess.run(soffice_command(["--headless", "--nologo", "--nodefault", "--norestore", "--nolockcheck", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", export_filter, "--outdir", str(output_dir), str(source)]), capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                raise HTTPException(422, "تجاوز تحويل المستند الحد الزمني المسموح")
+            except OSError:
+                raise HTTPException(503, "تعذر تشغيل LibreOffice على الخادم")
             candidates = [p for p in output_dir.iterdir() if p.is_file() and p.suffix.lower() == "." + target]
             if result.returncode or not candidates:
                 raise HTTPException(422, "فشل تحويل المستند. قد لا تدعم LibreOffice هذا النوع من الملفات.")
@@ -287,6 +357,14 @@ def convert_file(file: UploadFile = File(...), target: str = Form(...)):
             if target in AUDIO_CODECS and any(s.get("codec_type") == "audio" for s in streams):
                 codec, muxer = AUDIO_CODECS[target]
                 command = [FFMPEG, "-nostdin", "-v", "error", "-i", str(source), "-map", "0:a:0", "-vn", "-c:a", codec, "-f", muxer, "-fs", str(MAX_MEDIA_OUTPUT), "-y", str(output)]
+            elif target == "gif" and any(s.get("codec_type") == "video" for s in streams):
+                gif_filter = (
+                    f"fps={GIF_FPS},scale=w='min({GIF_MAX_WIDTH},iw)':h='min({GIF_MAX_WIDTH},ih)':"
+                    "force_original_aspect_ratio=decrease:flags=lanczos,"
+                    "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];"
+                    "[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+                )
+                command = [FFMPEG, "-nostdin", "-v", "error", "-i", str(source), "-filter_complex", gif_filter, "-an", "-loop", "0", "-fs", str(MAX_MEDIA_OUTPUT), "-y", str(output)]
             elif target in VIDEO_CONTAINERS and any(s.get("codec_type") == "video" for s in streams):
                 video_codec, audio_codec = VIDEO_CONTAINERS[target]
                 command = [FFMPEG, "-nostdin", "-v", "error", "-i", str(source), "-map", "0:v:0", "-map", "0:a?", "-c:v", video_codec, "-c:a", audio_codec]
@@ -303,10 +381,12 @@ def convert_file(file: UploadFile = File(...), target: str = Form(...)):
                 raise HTTPException(422, "فشل التحويل. قد لا يكون الترميز متاحًا لهذا الملف.")
         if not output.is_file() or output.stat().st_size == 0:
             raise HTTPException(422, "لم ينتج المحول ملفًا صالحًا")
+        if target == "gif" and not media_signature_ok(output, "gif"):
+            raise HTTPException(422, "لم ينتج المحول ملف GIF صالحًا")
         document_outputs = {ext for group in DOCUMENT_GROUPS for ext in group["outputs"]}
         if FFMPEG and target not in IMAGE_OUTPUTS and target not in document_outputs:
             ffprobe(output)
-        media_type = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "flac": "audio/flac", "opus": "audio/opus", "mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo"}.get(target, "application/octet-stream")
+        media_type = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp", "mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "flac": "audio/flac", "opus": "audio/opus", "mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo"}.get(target, "application/octet-stream")
         return FileResponse(output, media_type=media_type, filename=f"{safe_stem(file.filename)}.{target}", background=BackgroundTask(cleanup_dir, temp))
     except Exception:
         cleanup_dir(temp)

@@ -58,6 +58,13 @@ def main():
         assert '"codec_type": "video"' in probe.stdout and '"codec_type": "audio"' in probe.stdout
         print("PASS video MP4 -> MKV; video and audio streams verified with ffprobe")
 
+        converted = upload(video_path, "gif")
+        assert converted.content.startswith(b"GIF8")
+        with Image.open(io.BytesIO(converted.content)) as result:
+            assert result.format == "GIF" and getattr(result, "is_animated", False) and result.n_frames > 1
+            gif_frames = result.n_frames
+        print(f"PASS video MP4 -> GIF; animated GIF with {gif_frames} frames verified")
+
         rtf_path = work / "note.rtf"
         rtf_path.write_text(r"{\rtf1\ansi open-Download conversion check}", encoding="ascii")
         converted = upload(rtf_path, "pdf")

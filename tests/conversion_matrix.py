@@ -13,7 +13,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from backend.app import FFMPEG, FFPROBE
+from backend.app import FFMPEG, FFPROBE, SOFFICE, soffice_command
 
 BASE = "http://127.0.0.1:8000"
 
@@ -31,6 +31,31 @@ def verify_media(data: bytes, suffix: str, directory: Path):
     result.write_bytes(data)
     probe = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(result)], capture_output=True, text=True, check=True, timeout=45)
     return probe.stdout
+
+
+def lo_export(source: Path, target: str, directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    profile = directory / f"profile-{target}"
+    result = subprocess.run(soffice_command(["--headless", "--nologo", "--nodefault", "--norestore", "--nolockcheck", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", target, "--outdir", str(directory), str(source)]), capture_output=True, text=True, timeout=180)
+    output = directory / f"{source.stem}.{target.split(':')[0]}"
+    if result.returncode or not output.is_file():
+        raise AssertionError(f"LibreOffice fixture {source.name} -> {target} failed: {result.stdout[-300:]} {result.stderr[-300:]}")
+    return output
+
+
+def verify_document(data: bytes, target: str):
+    if target == "pdf":
+        assert data.startswith(b"%PDF-")
+    elif target in {"docx", "odt", "pptx", "odp", "xlsx", "ods"}:
+        assert zipfile.is_zipfile(io.BytesIO(data))
+    elif target == "rtf":
+        assert data.lstrip(b"\xef\xbb\xbf").startswith(b"{\\rtf")
+    elif target == "txt":
+        assert data.decode("utf-8").strip()
+    elif target == "html":
+        assert b"<html" in data.lower()
+    else:
+        assert data
 
 
 def create_test_odp(path: Path):
@@ -108,6 +133,49 @@ def main():
             data = convert(odp, ext)
             assert data.startswith(b"%PDF-") if ext == "pdf" else data.startswith(b"PK")
         print(f"PASS {len(outputs['presentations']) - 1} presentation conversions returned valid outputs")
+
+        if SOFFICE:
+            fixtures = directory / "fixtures"
+            text = directory / "note.txt"
+            text.write_text("conversion matrix", encoding="utf-8")
+            page = directory / "page.html"
+            page.write_text("<!doctype html><html><body><h1>conversion matrix</h1></body></html>", encoding="utf-8")
+
+            document_sources = {"rtf": rtf, "txt": text, "html": page}
+            for ext in ("doc", "docx", "odt"):
+                document_sources[ext] = lo_export(rtf, ext, fixtures / "documents")
+            document_count = 0
+            for source_ext, source in document_sources.items():
+                for ext in outputs["documents"]:
+                    if ext == source_ext:
+                        continue
+                    verify_document(convert(source, ext), ext)
+                    document_count += 1
+            print(f"PASS {document_count} document input/output combinations for {len(document_sources)} input formats")
+
+            presentation_sources = {"odp": odp}
+            for ext in ("ppt", "pptx"):
+                presentation_sources[ext] = lo_export(odp, ext, fixtures / "presentations")
+            presentation_count = 0
+            for source_ext, source in presentation_sources.items():
+                for ext in outputs["presentations"]:
+                    if ext == source_ext:
+                        continue
+                    verify_document(convert(source, ext), ext)
+                    presentation_count += 1
+            print(f"PASS {presentation_count} presentation input/output combinations for {len(presentation_sources)} input formats")
+
+            spreadsheet_sources = {"csv": csv}
+            for ext in ("xls", "xlsx", "ods"):
+                spreadsheet_sources[ext] = lo_export(csv, ext, fixtures / "spreadsheets")
+            spreadsheet_count = 0
+            for source_ext, source in spreadsheet_sources.items():
+                for ext in outputs["spreadsheets"]:
+                    if ext == source_ext:
+                        continue
+                    verify_document(convert(source, ext), ext)
+                    spreadsheet_count += 1
+            print(f"PASS {spreadsheet_count} spreadsheet input/output combinations for {len(spreadsheet_sources)} input formats")
 
 
 if __name__ == "__main__":

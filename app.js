@@ -43,7 +43,7 @@ function renderOutputs() {
     if (ext === sourceExt) continue;
     const option = document.createElement('option');
     option.value = ext;
-    option.textContent = ext.toUpperCase();
+    option.textContent = ext === 'gif' && item.category === 'video' ? 'GIF · متحرك' : ext.toUpperCase();
     outputSelect.append(option);
   }
   outputSelect.disabled = !item?.available || !item.outputs.length;
