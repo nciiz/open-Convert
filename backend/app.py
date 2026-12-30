@@ -32,6 +32,11 @@ except ImportError:
     gallery_dl = None
 
 try:
+    import instaloader
+except ImportError:
+    instaloader = None
+
+try:
     import deno
 except ImportError:
     deno = None
@@ -466,10 +471,51 @@ def run_gallery_dl(arguments: list[str], url: str, timeout: int) -> subprocess.C
         raise HTTPException(422, "استغرق المنشور وقتًا أطول من المسموح")
 
 
+def instagram_media(url: str) -> list[tuple[str, str]]:
+    """Anonymous fallback: (media URL, extension) for each item of a public Instagram post."""
+    parsed = urlsplit(url)
+    match = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", parsed.path)
+    if instaloader is None or not match or parsed.hostname not in ("instagram.com", "www.instagram.com"):
+        return []
+
+    class FailFast(instaloader.RateController):
+        def sleep(self, secs):  # never keep a web request waiting on Instagram's rate limit
+            if secs > 15:
+                raise instaloader.exceptions.ConnectionException("rate limit")
+            time.sleep(secs)
+
+    try:
+        loader = instaloader.Instaloader(quiet=True, max_connection_attempts=1, request_timeout=20, rate_controller=FailFast)
+        post = instaloader.Post.from_shortcode(loader.context, match.group(1))
+        if post.typename == "GraphSidecar":
+            items = [(node.video_url if node.is_video else node.display_url, node.is_video) for node in post.get_sidecar_nodes()]
+        else:
+            items = [(post.video_url if post.is_video else post.url, post.is_video)]
+        return [(link, "mp4" if is_video else "jpg") for link, is_video in items[:MAX_POST_FILES] if link]
+    except Exception:
+        return []
+
+
+def save_instagram(media: list[tuple[str, str]], folder: Path) -> None:
+    folder.mkdir(exist_ok=True)
+    context = instaloader.Instaloader(quiet=True, max_connection_attempts=1, request_timeout=20).context
+    total = 0
+    for number, (link, ext) in enumerate(media, 1):
+        response = context.get_raw(link)
+        with (folder / f"instagram_{number:02}.{ext}").open("wb") as out:
+            for chunk in response.iter_content(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_MEDIA_OUTPUT:
+                    raise HTTPException(413, "حجم المنشور يتجاوز الحد المسموح")
+                out.write(chunk)
+
+
 def post_info(url: str) -> dict:
     result = run_gallery_dl(["--get-urls"], url, 90)
     # Lines starting with "| " are fallback URLs of the previous file.
     count = sum(line.startswith(("http", "ytdl:")) for line in result.stdout.splitlines())
+    if not count:
+        count = len(instagram_media(url))
     if not count:
         raise HTTPException(422, failure_reason(result.stderr))
     return {"kind": "post", "title": "منشور", "extractor": urlsplit(url).hostname, "count": count}
@@ -478,7 +524,18 @@ def post_info(url: str) -> dict:
 def download_post(url: str, temp: str) -> Path:
     folder = Path(temp) / "post"
     result = run_gallery_dl(["-D", str(folder), "--filesize-max", str(MAX_MEDIA_OUTPUT)], url, 600)
-    files = sorted(p for p in folder.glob("*") if p.is_file() and not p.name.endswith(".part") and p.stat().st_size)
+    def finished() -> list[Path]:
+        return sorted(p for p in folder.glob("*") if p.is_file() and not p.name.endswith(".part") and p.stat().st_size)
+
+    files = finished()
+    if not files and (media := instagram_media(url)):
+        try:
+            save_instagram(media, folder)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(422, failure_reason(str(exc)))
+        files = finished()
     if not files:
         raise HTTPException(422, failure_reason(result.stderr))
     if sum(p.stat().st_size for p in files) > MAX_MEDIA_OUTPUT:
