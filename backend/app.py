@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -460,7 +461,17 @@ def failure_reason(text: str) -> str:
     return "تعذر استخراج الوسائط من الرابط. تحقق منه أو جرّب لاحقًا"
 
 
+TRACE: ContextVar[list | None] = ContextVar("trace", default=None)
+
+
+def with_trace(message: str) -> str:
+    """Temporary diagnostics: show why each post method failed."""
+    return f"{message} [تشخيص: {' || '.join(TRACE.get() or ['لم تبدأ أي محاولة'])}]"
+
+
 def log_step(step: str, detail: object) -> None:
+    if (trace := TRACE.get()) is not None:
+        trace.append(f"{step}: {str(detail).strip()[-160:]}")
     print(f"[post] {step}: {str(detail)[-600:]}", file=sys.stderr, flush=True)
 
 
@@ -600,6 +611,7 @@ def download_post(url: str, temp: str) -> Path:
 def media_info(request: LinkRequest):
     if yt_dlp is None or not FFMPEG:
         raise HTTPException(503, "يلزم yt-dlp وFFmpeg لتفعيل تنزيل الوسائط")
+    TRACE.set([])
     try:
         with yt_dlp.YoutubeDL(media_options()) as ydl:
             info = ydl.extract_info(request.url, download=False)
@@ -609,8 +621,10 @@ def media_info(request: LinkRequest):
         except HTTPException as post_error:
             # Prefer gallery-dl's reason (e.g. login required) unless it does not know the site.
             if post_error.detail in (failure_reason("unsupported url"), failure_reason("")):
-                raise HTTPException(422, failure_reason(str(exc)))
-            raise
+                raise HTTPException(422, with_trace(failure_reason(str(exc))))
+            raise HTTPException(post_error.status_code, with_trace(post_error.detail))
+        except Exception as error:
+            raise HTTPException(422, with_trace(f"{type(error).__name__}: {str(error)[-160:]}"))
     found = (info.get("formats") or ([info] if info.get("url") else [])) if info else []
     if not any(f.get("vcodec") != "none" or f.get("acodec") != "none" for f in found):
         return post_info(request.url)
