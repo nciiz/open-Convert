@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import ipaddress
 import json
 import os
@@ -471,6 +472,40 @@ def run_gallery_dl(arguments: list[str], url: str, timeout: int) -> subprocess.C
         raise HTTPException(422, "استغرق المنشور وقتًا أطول من المسموح")
 
 
+def parse_instagram_embed(page: str) -> list[tuple[str, str]]:
+    """Read media links from Instagram's public embed page."""
+    items = []
+    found = re.search(r'"contextJSON":("(?:\\.|[^"\\])*")', page)
+    if found:
+        try:
+            data = json.loads(json.loads(found.group(1)))
+            media = (data.get("gql_data") or {}).get("shortcode_media") or {}
+            children = [edge["node"] for edge in (media.get("edge_sidecar_to_children") or {}).get("edges", [])]
+            for node in children or [media]:
+                is_video = bool(node.get("is_video"))
+                link = node.get("video_url" if is_video else "display_url")
+                if link:
+                    items.append((link, "mp4" if is_video else "jpg"))
+        except (ValueError, AttributeError, KeyError, TypeError):
+            items = []
+    # Static markup only holds the cover image, so never use it for videos.
+    if not items and 'data-media-type="GraphImage"' in page:
+        image = re.search(r'<img[^>]*class="EmbeddedMediaImage"[^>]*?\ssrc="([^"]+)"', page)
+        if image:
+            items = [(html.unescape(image.group(1)), "jpg")]
+    return [(link, ext) for link, ext in items if (urlsplit(link).hostname or "").endswith((".cdninstagram.com", ".fbcdn.net"))][:MAX_POST_FILES]
+
+
+def instagram_embed_media(shortcode: str) -> list[tuple[str, str]]:
+    try:
+        from curl_cffi import requests as browser
+
+        response = browser.get(f"https://www.instagram.com/p/{shortcode}/embed/captioned/", impersonate="chrome", timeout=20)
+        return parse_instagram_embed(response.text) if response.status_code == 200 else []
+    except Exception:
+        return []
+
+
 def instagram_media(url: str) -> list[tuple[str, str]]:
     """Anonymous fallback: (media URL, extension) for each item of a public Instagram post."""
     parsed = urlsplit(url)
@@ -493,7 +528,7 @@ def instagram_media(url: str) -> list[tuple[str, str]]:
             items = [(post.video_url if post.is_video else post.url, post.is_video)]
         return [(link, "mp4" if is_video else "jpg") for link, is_video in items[:MAX_POST_FILES] if link]
     except Exception:
-        return []
+        return instagram_embed_media(match.group(1))
 
 
 def save_instagram(media: list[tuple[str, str]], folder: Path) -> None:
