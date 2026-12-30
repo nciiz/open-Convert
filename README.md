@@ -55,13 +55,20 @@ flatpak install --user flathub org.libreoffice.LibreOffice
 - حد الرفع 150 ميغابايت، وحد تنزيل الناتج 512 ميغابايت، والمدة القصوى ساعتان.
 - الملفات المؤقتة تُحذف بعد إرسال النتيجة. لا يستخدم الموقع تخزينًا دائمًا.
 
+## المنشورات والمنصات التي ترفض التنزيل
+
+- منشورات الصور والألبومات تُنزَّل عبر gallery-dl (حتى 30 ملفًا، وأكثر من ملف يخرج بصيغة ZIP). المنشورات النصية البحتة غير مدعومة.
+- بعض المنصات تطلب تسجيل دخول. للاستخدام المحلي الخاص فقط يمكن ضبط المتغير `MEDIA_COOKIES_FILE` على مسار ملف `cookies.txt`. لا تضبطه على موقع عام لأن كل زائر سيصل إلى ما يراه حسابك.
+- حدّث `yt-dlp` و`gallery-dl` باستمرار لأن المنصات تتغير.
+- عناوين خوادم الاستضافة كثيرًا ما تكون محجوبة من المنصات، والتشغيل المحلي أنجح عادة.
+
 ## واجهات API
 
 - `GET /api/health` حالة المحركات.
 - `GET /api/capabilities` الصيغ والمحركات المتاحة حاليًا.
 - `POST /api/convert` ملف `file` وصيغة `target` كحقول multipart.
 - `POST /api/media/info` رابط JSON بصيغة `{ "url": "https://..." }`.
-- `POST /api/media/download` حقول multipart: `url`, `mode`, `quality`, `output_format`.
+- `POST /api/media/download` حقول multipart: `url`, `mode` (`video` أو `audio` أو `post`), `quality`, `output_format`.
 
 ## التحقق
 

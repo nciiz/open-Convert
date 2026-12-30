@@ -246,20 +246,30 @@ document.querySelector('#inspectButton').addEventListener('click', async () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || 'تعذر فحص الرابط.');
     const qualities = document.querySelector('#mediaQuality');
+    setPostMode(data.kind === 'post');
     qualities.replaceChildren(new Option('أفضل جودة متاحة', 'best'));
     for (const quality of data.qualities || []) qualities.append(new Option(quality, quality.replace(/p$/, '')));
-    mediaInfo.textContent = `${data.title} · ${data.extractor} · ${durationText(data.duration)}`;
+    mediaInfo.textContent = data.kind === 'post'
+      ? `${data.title} · ${data.extractor} · عدد الملفات ${data.count}`
+      : `${data.title} · ${data.extractor} · ${durationText(data.duration)}`;
     mediaInfo.hidden = false; mediaControls.hidden = false;
-    setMediaMessage('تم استخراج معلومات الوسيط. اختر الصيغة والجودة ثم نزّل الملف.');
+    setMediaMessage(data.kind === 'post' ? 'تم فحص المنشور. أكثر من ملف ينزل بملف ZIP.' : 'تم استخراج معلومات الوسيط. اختر الصيغة والجودة ثم نزّل الملف.');
   } catch (error) {
     setMediaMessage(error.message || 'تعذر فحص الرابط.', true);
   } finally {
     button.disabled = false; button.innerHTML = 'فحص الرابط <span>⌕</span>';
   }
 });
+function setPostMode(isPost) {
+  const mode = document.querySelector('#mediaMode');
+  mode.replaceChildren(...(isPost ? [new Option('منشور', 'post')] : [new Option('فيديو', 'video'), new Option('صوت', 'audio'), new Option('صور المنشور', 'post')]));
+  mode.dispatchEvent(new Event('change'));
+}
 document.querySelector('#mediaMode').addEventListener('change', event => {
   const isAudio = event.target.value === 'audio';
-  document.querySelector('#qualityWrap').hidden = isAudio;
+  const isPost = event.target.value === 'post';
+  document.querySelector('#qualityWrap').hidden = isAudio || isPost;
+  document.querySelector('#formatWrap').hidden = isPost;
   const format = document.querySelector('#mediaFormat');
   format.replaceChildren(...(isAudio ? ['mp3', 'm4a', 'aac', 'wav', 'flac', 'opus', 'ogg'] : ['mp4', 'mkv', 'webm']).map(ext => new Option(ext.toUpperCase(), ext)));
 });
@@ -282,7 +292,8 @@ document.querySelector('#downloadButton').addEventListener('click', async () => 
     if (!blob.size) throw new Error('لم ينتج التنزيل ملفًا صالحًا.');
     const disposition = response.headers.get('content-disposition') || '';
     const match = disposition.match(/filename="?([^";]+)"?/i);
-    const filename = match ? decodeURIComponent(match[1]) : `openConvert.${document.querySelector('#mediaFormat').value}`;
+    const encoded = disposition.match(/filename\*=utf-8''([^;]+)/i);
+    const filename = encoded ? decodeURIComponent(encoded[1]) : match ? match[1] : `openConvert.${document.querySelector('#mediaFormat').value}`;
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a'); link.href = url; link.download = filename; link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30_000);

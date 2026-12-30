@@ -7,6 +7,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -26,6 +27,16 @@ except ImportError:
     yt_dlp = None
 
 try:
+    import gallery_dl
+except ImportError:
+    gallery_dl = None
+
+try:
+    import deno
+except ImportError:
+    deno = None
+
+try:
     import ffmpeg as bundled_ffmpeg
 except ImportError:
     bundled_ffmpeg = None
@@ -43,6 +54,9 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:8000", "http
 MAX_UPLOAD = 150 * 1024 * 1024
 MAX_MEDIA_OUTPUT = 512 * 1024 * 1024
 MAX_DURATION = 2 * 60 * 60
+MAX_POST_FILES = 30
+# Optional Netscape cookies.txt. For private/local use only: every visitor downloads as this account.
+COOKIES_FILE = os.environ.get("MEDIA_COOKIES_FILE")
 def find_tool(name: str) -> str | None:
     found = shutil.which(name)
     if found:
@@ -417,7 +431,65 @@ class LinkRequest(BaseModel):
 def media_options():
     if yt_dlp is None:
         raise HTTPException(503, "yt-dlp غير مثبت؛ تنزيل الوسائط غير متاح")
-    return {"quiet": True, "no_warnings": True, "noprogress": True, "skip_download": True, "noplaylist": True, "socket_timeout": 20, "extractor_retries": 1, "no_color": True, "ffmpeg_location": FFMPEG}
+    options = {"quiet": True, "no_warnings": True, "noprogress": True, "skip_download": True, "noplaylist": True, "socket_timeout": 20, "retries": 5, "fragment_retries": 5, "extractor_retries": 3, "no_color": True, "ffmpeg_location": FFMPEG}
+    if deno is not None:  # YouTube needs a JavaScript runtime
+        options["js_runtimes"] = {"deno": {"path": deno.find_deno_bin()}}
+    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
+        options["cookiefile"] = COOKIES_FILE
+    return options
+
+
+def failure_reason(text: str) -> str:
+    text = text.lower()
+    if any(k in text for k in ("login", "log in", "sign in", "cookies", "authorization", "authentication", "private", "401")):
+        return "المنصة تطلب تسجيل دخول لهذا الرابط"
+    if any(k in text for k in ("429", "too many requests", "rate-limit", "rate limit")):
+        return "المنصة حدّت عدد الطلبات مؤقتًا. انتظر قليلًا ثم جرّب"
+    if any(k in text for k in ("403", "forbidden", "blocked", "not a bot", "captcha")):
+        return "المنصة حجبت طلب الخادم"
+    if any(k in text for k in ("unsupported url", "no suitable extractor")):
+        return "هذا الرابط غير مدعوم"
+    if any(k in text for k in ("404", "not found", "unavailable", "removed")):
+        return "المنشور غير موجود أو تم حذفه"
+    return "تعذر استخراج الوسائط من الرابط. تحقق منه أو جرّب لاحقًا"
+
+
+def run_gallery_dl(arguments: list[str], url: str, timeout: int) -> subprocess.CompletedProcess:
+    if gallery_dl is None:
+        raise HTTPException(503, "gallery-dl غير مثبت؛ تنزيل المنشورات غير متاح")
+    command = [sys.executable, "-m", "gallery_dl", "--config-ignore", "--retries", "3", "--http-timeout", "20", "--range", f"1-{MAX_POST_FILES}"]
+    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
+        command += ["--cookies", COOKIES_FILE]
+    try:
+        return subprocess.run([*command, *arguments, url], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(422, "استغرق المنشور وقتًا أطول من المسموح")
+
+
+def post_info(url: str) -> dict:
+    result = run_gallery_dl(["--get-urls"], url, 90)
+    # Lines starting with "| " are fallback URLs of the previous file.
+    count = sum(line.startswith(("http", "ytdl:")) for line in result.stdout.splitlines())
+    if not count:
+        raise HTTPException(422, failure_reason(result.stderr))
+    return {"kind": "post", "title": "منشور", "extractor": urlsplit(url).hostname, "count": count}
+
+
+def download_post(url: str, temp: str) -> Path:
+    folder = Path(temp) / "post"
+    result = run_gallery_dl(["-D", str(folder), "--filesize-max", str(MAX_MEDIA_OUTPUT)], url, 600)
+    files = sorted(p for p in folder.glob("*") if p.is_file() and not p.name.endswith(".part") and p.stat().st_size)
+    if not files:
+        raise HTTPException(422, failure_reason(result.stderr))
+    if sum(p.stat().st_size for p in files) > MAX_MEDIA_OUTPUT:
+        raise HTTPException(413, "حجم المنشور يتجاوز الحد المسموح")
+    if len(files) == 1:
+        return files[0]
+    archive = Path(temp) / "post.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+        for item in files:
+            bundle.write(item, item.name)
+    return archive
 
 
 @app.post("/api/media/info")
@@ -427,16 +499,20 @@ def media_info(request: LinkRequest):
     try:
         with yt_dlp.YoutubeDL(media_options()) as ydl:
             info = ydl.extract_info(request.url, download=False)
-    except Exception:
-        raise HTTPException(422, "تعذر استخراج معلومات الرابط. تحقق من الرابط أو جرّب لاحقًا.")
-    if not info:
-        raise HTTPException(422, "لم يُعثر على وسيط قابل للتنزيل في هذا الرابط")
+    except Exception as exc:
+        try:
+            return post_info(request.url)
+        except HTTPException:
+            raise HTTPException(422, failure_reason(str(exc)))
+    found = (info.get("formats") or ([info] if info.get("url") else [])) if info else []
+    if not any(f.get("vcodec") != "none" or f.get("acodec") != "none" for f in found):
+        return post_info(request.url)
     duration = info.get("duration")
     if duration and duration > MAX_DURATION:
         raise HTTPException(413, "مدة الوسائط تتجاوز الحد المسموح (ساعتان)")
     formats = info.get("formats") or []
     qualities = sorted({str(f.get("height")) + "p" for f in formats if f.get("height") and f.get("vcodec") != "none"}, key=lambda x: int(x[:-1]))
-    return {"title": info.get("title") or "وسيط", "duration": duration, "extractor": info.get("extractor_key") or "موقع مدعوم", "qualities": qualities[-8:], "audioAvailable": any(f.get("acodec") != "none" for f in formats)}
+    return {"kind": "media", "title": info.get("title") or "وسيط", "duration": duration, "extractor": info.get("extractor_key") or "موقع مدعوم", "qualities": qualities[-8:], "audioAvailable": any(f.get("acodec") != "none" for f in formats)}
 
 
 @app.get("/api/media/platforms")
@@ -469,7 +545,7 @@ def media_download(url: str = Form(...), mode: str = Form("video"), quality: str
         request = LinkRequest(url=url)
     except ValidationError as exc:
         raise HTTPException(422, exc.errors()[0]["msg"])
-    if mode not in ("video", "audio"):
+    if mode not in ("video", "audio", "post"):
         raise HTTPException(422, "نوع التنزيل غير صالح")
     if mode == "video" and output_format not in ("mp4", "mkv", "webm"):
         raise HTTPException(422, "صيغة الفيديو غير مدعومة")
@@ -479,6 +555,9 @@ def media_download(url: str = Form(...), mode: str = Form("video"), quality: str
         raise HTTPException(422, "الجودة المختارة غير صالحة")
     temp = tempfile.mkdtemp(prefix="openconvert-media-")
     try:
+        if mode == "post":
+            output = download_post(request.url, temp)
+            return FileResponse(output, filename=output.name, media_type="application/octet-stream", background=BackgroundTask(cleanup_dir, temp))
         if mode == "audio":
             opts = {**media_options(), "skip_download": False, "format": "bestaudio/best", "outtmpl": str(Path(temp) / "%(title).120B.%(ext)s"), "max_filesize": MAX_MEDIA_OUTPUT, "progress_hooks": [lambda status: (_ for _ in ()).throw(yt_dlp.utils.DownloadError("download size limit")) if status.get("downloaded_bytes", 0) > MAX_MEDIA_OUTPUT else None], "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": AUDIO_DOWNLOAD_FORMATS[output_format], "preferredquality": "192"}], "overwrites": True}
         else:
@@ -497,6 +576,6 @@ def media_download(url: str = Form(...), mode: str = Form("video"), quality: str
     except HTTPException:
         cleanup_dir(temp)
         raise
-    except Exception:
+    except Exception as exc:
         cleanup_dir(temp)
-        raise HTTPException(422, "تعذر تنزيل الرابط أو تحويله. قد تكون المنصة حظرت الطلب أو غير مدعومة حاليًا.")
+        raise HTTPException(422, failure_reason(str(exc)))
