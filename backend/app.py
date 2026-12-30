@@ -502,8 +502,11 @@ def media_info(request: LinkRequest):
     except Exception as exc:
         try:
             return post_info(request.url)
-        except HTTPException:
-            raise HTTPException(422, failure_reason(str(exc)))
+        except HTTPException as post_error:
+            # Prefer gallery-dl's reason (e.g. login required) unless it does not know the site.
+            if post_error.detail in (failure_reason("unsupported url"), failure_reason("")):
+                raise HTTPException(422, failure_reason(str(exc)))
+            raise
     found = (info.get("formats") or ([info] if info.get("url") else [])) if info else []
     if not any(f.get("vcodec") != "none" or f.get("acodec") != "none" for f in found):
         return post_info(request.url)
