@@ -460,6 +460,10 @@ def failure_reason(text: str) -> str:
     return "تعذر استخراج الوسائط من الرابط. تحقق منه أو جرّب لاحقًا"
 
 
+def log_step(step: str, detail: object) -> None:
+    print(f"[post] {step}: {str(detail)[-600:]}", file=sys.stderr, flush=True)
+
+
 def run_gallery_dl(arguments: list[str], url: str, timeout: int) -> subprocess.CompletedProcess:
     if gallery_dl is None:
         raise HTTPException(503, "gallery-dl غير مثبت؛ تنزيل المنشورات غير متاح")
@@ -467,7 +471,11 @@ def run_gallery_dl(arguments: list[str], url: str, timeout: int) -> subprocess.C
     if COOKIES_FILE and Path(COOKIES_FILE).is_file():
         command += ["--cookies", COOKIES_FILE]
     try:
-        return subprocess.run([*command, *arguments, url], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        # Serverless hosts add dependencies to sys.path at runtime; pass it on to the child process.
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+        result = subprocess.run([*command, *arguments, url], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        log_step("gallery-dl", f"exit {result.returncode}; {result.stderr.strip() or 'no errors'}")
+        return result
     except subprocess.TimeoutExpired:
         raise HTTPException(422, "استغرق المنشور وقتًا أطول من المسموح")
 
@@ -501,8 +509,11 @@ def instagram_embed_media(shortcode: str) -> list[tuple[str, str]]:
         from curl_cffi import requests as browser
 
         response = browser.get(f"https://www.instagram.com/p/{shortcode}/embed/captioned/", impersonate="chrome", timeout=20)
-        return parse_instagram_embed(response.text) if response.status_code == 200 else []
-    except Exception:
+        items = parse_instagram_embed(response.text) if response.status_code == 200 else []
+        log_step("embed", f"status {response.status_code}; {len(response.text)} chars; {len(items)} files")
+        return items
+    except Exception as exc:
+        log_step("embed", f"{type(exc).__name__}: {exc}")
         return []
 
 
@@ -527,7 +538,8 @@ def instagram_media(url: str) -> list[tuple[str, str]]:
         else:
             items = [(post.video_url if post.is_video else post.url, post.is_video)]
         return [(link, "mp4" if is_video else "jpg") for link, is_video in items[:MAX_POST_FILES] if link]
-    except Exception:
+    except Exception as exc:
+        log_step("instaloader", f"{type(exc).__name__}: {exc}")
         return instagram_embed_media(match.group(1))
 
 
